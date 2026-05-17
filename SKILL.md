@@ -121,6 +121,141 @@ When the daemon shuts down, it terminates all child processes (agent loops run i
 
 The script continues running after the daemon exits.
 
+## 3a. systemd Service Management (Linux/WSL)
+
+When the daemon is managed by systemd (the preferred path on Linux/WSL2), the restart lifecycle is much simpler than the manual SIGTERM/nohup approach in Section 3. The hand still uses a detached restart script — restarting the daemon kills the hand mid-iteration, so the orchestration must run outside the daemon's process tree — but the script's body collapses to a few systemctl + curl calls.
+
+### Detecting systemd Management
+
+```bash
+systemctl cat openfang.service >/dev/null 2>&1 && echo "systemd" || echo "manual"
+```
+
+A non-zero exit means the service unit doesn't exist on this host — fall back to the manual path in Section 3. This detection is what `restart_method=auto` performs.
+
+### Expected Service Layout
+
+- **Unit file**: `/etc/systemd/system/openfang.service`
+- **ExecStart**: `/home/zow/.bin/openfang start` (a symlink to `target/release/openfang`)
+- **User=zow, Group=zow** — runs as the user, not root
+- **After=qwen.service** — systemd handles ordering with the local LLM, so the hand does NOT need to check qwen separately
+- **ExecStartPre** polls `http://127.0.0.1:8080/health` for up to 5 min so the daemon doesn't start until the model is loaded
+
+### Passwordless systemctl via sudoers
+
+The hand cannot prompt for a password. A sudoers drop-in at `/etc/sudoers.d/openfang` grants `zow` passwordless access to a narrow set of systemctl verbs scoped to `openfang.service` only:
+
+```
+zow ALL=(root) NOPASSWD: /usr/bin/systemctl start openfang.service
+zow ALL=(root) NOPASSWD: /usr/bin/systemctl stop openfang.service
+zow ALL=(root) NOPASSWD: /usr/bin/systemctl restart openfang.service
+zow ALL=(root) NOPASSWD: /usr/bin/systemctl reload openfang.service
+zow ALL=(root) NOPASSWD: /usr/bin/systemctl status openfang.service
+zow ALL=(root) NOPASSWD: /usr/bin/systemctl is-active openfang.service
+zow ALL=(root) NOPASSWD: /usr/bin/systemctl is-enabled openfang.service
+```
+
+Always invoke with `sudo -n` (non-interactive) so a missing/expired rule fails fast instead of hanging on a prompt.
+
+### Restart Verb
+
+```bash
+sudo -n systemctl restart openfang.service
+```
+
+systemd handles SIGTERM, the configured `TimeoutStopSec`, SIGKILL fallback, and respawn. No PID detection, no manual signal-and-wait, no nohup of the new daemon. The unit's `Restart=on-failure` also means a daemon crash is auto-recovered without hand involvement.
+
+### Health Check
+
+The daemon listens on port 4200; check via HTTP, not daemon.json:
+
+```bash
+curl -sf http://127.0.0.1:4200/api/health
+```
+
+systemctl's `is-active` returns `active` as soon as the process is spawned, which is too early — the API takes additional seconds to bind. Always poll the HTTP endpoint, not systemctl, for readiness.
+
+### Binary Update Flow
+
+The symlink architecture means the install step is unchanged from Section 3:
+
+1. Build at `target/$BUILD_PROFILE/openfang`
+2. `cp` the built binary over `target/release/openfang` (the symlink target)
+3. `sudo -n systemctl restart openfang.service` — picks up the new binary
+
+The running file is replaced atomically by `cp` (since systemd has the file open via memory-mapping, the inode is held until the next exec — and `cp` writes a new file then renames).
+
+### Simplified Restart Script (systemd path)
+
+```bash
+#!/bin/bash
+set -u
+LOCK="$HOME/.openfang/self-update.lock"
+trap 'rm -f "$LOCK"' EXIT
+
+KEYBASE_TEAM="<embedded>"
+REPO_DIR="<embedded>"
+ROLLBACK_COMMIT="<embedded>"
+BUILD_PROFILE="<embedded>"
+BINARY_PATH="<embedded>"
+
+post_kb() {
+  printf '{"method":"send","params":{"options":{"channel":{"name":"%s","topic_name":"%s","members_type":"team"},"message":{"body":"%s"}}}}' \
+    "$KEYBASE_TEAM" "$1" "$2" | keybase chat api
+}
+
+sleep 2  # let the hand iteration finish cleanly
+
+if ! sudo -n systemctl restart openfang.service; then
+  post_kb alerts "@drzow self-update ($(hostname)) RESTART FAILED: systemctl returned non-zero. $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  exit 1
+fi
+
+# Poll API health — systemctl is-active activates too early
+for _ in $(seq 1 30); do
+  curl -sf http://127.0.0.1:4200/api/health >/dev/null 2>&1 && {
+    post_kb info "self-update ($(hostname)): daemon restarted successfully via systemd. $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    exit 0
+  }
+  sleep 3
+done
+
+# Health check failed — rollback
+post_kb alerts "@drzow self-update ($(hostname)) HEALTH CHECK FAILED — rolling back to $ROLLBACK_COMMIT. $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+git -C "$REPO_DIR" reset --hard "$ROLLBACK_COMMIT"
+(cd "$REPO_DIR" && cargo clean -p openfang-cli -p openfang-desktop && \
+ cargo build --profile "$BUILD_PROFILE" -p openfang-cli) || {
+  post_kb alerts "@drzow self-update ($(hostname)) CRITICAL: rollback build failed. Manual intervention required. $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  exit 2
+}
+
+cp "$REPO_DIR/target/$BUILD_PROFILE/openfang" "$BINARY_PATH"
+sudo -n systemctl restart openfang.service
+sleep 30
+if curl -sf http://127.0.0.1:4200/api/health >/dev/null 2>&1; then
+  post_kb alerts "@drzow self-update ($(hostname)) ROLLBACK COMPLETE: $ROLLBACK_COMMIT restored. $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  exit 0
+fi
+post_kb alerts "@drzow self-update ($(hostname)) CRITICAL: rollback restart also failed. Manual intervention. $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+exit 2
+```
+
+The script is shorter, has no SIGTERM/SIGKILL escalation, no PID parsing, and no daemon.json polling — systemd owns the lifecycle.
+
+### When to Prefer systemd vs Manual
+
+| Situation | Path |
+|-----------|------|
+| Linux/WSL with `openfang.service` installed and sudoers drop-in present | systemd |
+| Linux/WSL without the unit | manual |
+| macOS | manual (no systemd; launchd would be analogous but is not implemented in this hand) |
+| Service unit exists but sudoers rule missing | manual — `sudo -n` will fail; fall back rather than hang |
+
+The `auto` value of `restart_method` performs the detection on every run.
+
+---
+
 ## 4. Rollback Procedures
 
 ### Git Rollback
@@ -244,6 +379,10 @@ Self-Update Hand (<hostname>): update complete. Commit: <short hash>. Daemon res
 | daemon.json deleted | Script tries to read after shutdown | Embed values as literals at generation time |
 | Rollback build fails | Both new and old builds broken | CRITICAL alert, manual intervention |
 | `/tmp` noexec | Script at /tmp won't execute | Script lives at ~/.openfang/, invoked via `bash` |
+| sudoers rule missing | `sudo -n systemctl` exits 1 with "a password is required" | Detect via `sudo -n -l systemctl` before attempting; fall back to manual path or alert |
+| Service unit missing | `systemctl cat openfang.service` exits 1 | `restart_method=auto` falls back to manual path |
+| Health check passes but logs show errors | `/api/health` returns 200 even when subsystems are degraded | Future: add a deeper `/api/ready` endpoint; for now, monitor via dashboard metrics |
+| qwen down at restart time | `ExecStartPre` health-poll on qwen.service times out after 5 min, openfang fails to start | Hand's HTTP health check fails → rollback path triggers |
 
 ## 8. Knowledge Graph Entities
 

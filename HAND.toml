@@ -116,6 +116,32 @@ setting_type = "toggle"
 default = "true"
 
 [[settings]]
+key = "restart_method"
+label = "Restart Method"
+description = "How to restart the daemon. 'auto' detects a systemd-managed openfang.service and uses systemctl when available, falling back to direct SIGTERM/nohup. 'systemd' forces systemctl (fails if not installed). 'manual' forces the legacy SIGTERM/nohup path."
+setting_type = "select"
+default = "auto"
+
+[[settings.options]]
+value = "auto"
+label = "Auto-detect (recommended)"
+
+[[settings.options]]
+value = "systemd"
+label = "Force systemctl (Linux/WSL with openfang.service)"
+
+[[settings.options]]
+value = "manual"
+label = "Force SIGTERM + nohup (legacy/macOS)"
+
+[[settings]]
+key = "service_name"
+label = "systemd Service Name"
+description = "The systemd unit name when restart_method uses systemctl. Default matches the unit installed at /etc/systemd/system/openfang.service."
+setting_type = "text"
+default = "openfang.service"
+
+[[settings]]
 key = "keybase_team"
 label = "Keybase Team"
 description = "Keybase team for status notifications."
@@ -168,6 +194,8 @@ Run this every time you are activated (scheduled or on-demand).
    - `upstream_branch` — branch to track on upstream (default: `main`)
    - `build_profile` — cargo build profile (default: `release-fast`)
    - `auto_restart` — whether to automatically restart the daemon after a successful build
+   - `restart_method` — `auto` | `systemd` | `manual` (default: `auto`)
+   - `service_name` — systemd unit name when using systemctl (default: `openfang.service`)
    - `keybase_team` — Keybase team for notifications (default: `drzowbot`)
 
 3. **Recover state** from memory:
@@ -349,26 +377,40 @@ If no schedule for this hand exists:
 
 ## PHASE 5 — Install Binary & Restart
 
-1. **Detect running daemon PID**:
-   ```bash
-   cat "$HOME/.openfang/daemon.json"
-   ```
-   Parse the PID from the daemon.json file.
+### Phase 5.0 — Determine Restart Mode
 
-2. **Detect running binary path**:
-   ```bash
-   readlink /proc/<PID>/exe
-   ```
-   Fallback if readlink fails:
-   ```bash
-   which openfang
-   ```
+Read the `restart_method` setting:
 
-3. **Determine built binary path**: Based on the build profile:
+- `systemd` → use the systemctl path (5B). If `systemctl cat <service_name>` fails, hard abort.
+- `manual` → use the SIGTERM/nohup path (5A).
+- `auto` (default) → probe:
+  ```bash
+  systemctl cat <service_name> >/dev/null 2>&1 && \
+    sudo -n -l /usr/bin/systemctl restart <service_name> >/dev/null 2>&1
+  ```
+  If both succeed, mode = systemd (5B). Otherwise mode = manual (5A).
+
+The second check (`sudo -n -l`) verifies the sudoers rule actually allows passwordless restart. A unit with no sudoers grant would hang the restart script on a password prompt, so we fall back to manual rather than risk that.
+
+Steps 1–6 below apply to both modes.
+
+1. **Determine built binary path**: Based on the build profile:
    - `release` → `$REPO_DIR/target/release/openfang`
    - `release-fast` → `$REPO_DIR/target/release-fast/openfang`
 
-4. **Smoke test the built binary**:
+2. **Determine installed binary path**:
+   - **systemd mode**: read `ExecStart=` from `systemctl cat <service_name>` and resolve the symlink:
+     ```bash
+     EXEC_PATH=$(systemctl cat <service_name> | awk -F= '/^ExecStart=/{print $2}' | awk '{print $1}')
+     INSTALLED_PATH=$(readlink -f "$EXEC_PATH")
+     ```
+   - **manual mode**: use the existing PID-based detection:
+     ```bash
+     DAEMON_PID=$(jq -r .pid "$HOME/.openfang/daemon.json")
+     INSTALLED_PATH=$(readlink "/proc/$DAEMON_PID/exe" 2>/dev/null || which openfang)
+     ```
+
+3. **Smoke test the built binary**:
    ```bash
    "$BUILT_BINARY" --version
    ```
@@ -378,20 +420,22 @@ If no schedule for this hand exists:
    - `memory_store "self_update_last_error" "smoke_test_failed: <ROLLBACK_COMMIT> at <timestamp>"`
    - **STOP.**
 
-5. **Copy built binary to installed location**:
+4. **Copy built binary to installed location**:
    ```bash
    cp "$BUILT_BINARY" "$INSTALLED_PATH"
    ```
 
-6. **If `auto_restart` is disabled**: Post to #info that the build is ready but manual restart is needed, then skip to Phase 7.
+5. **If `auto_restart` is disabled**: Post to #info that the build is ready but manual restart is needed, then skip to Phase 7.
 
-7. **Check platform**:
-   ```bash
-   uname -s
-   ```
-   If not `Linux`: post to #info that manual restart is needed on this platform, skip to Phase 7.
+6. **Check platform compatibility for the chosen mode**:
+   - systemd mode is Linux-only (WSL2 included). On non-Linux, force fallback to manual.
+   - manual mode requires `uname -s` = `Linux`. On other platforms: post to #info, skip to Phase 7.
 
-8. **Generate restart script** at `$HOME/.openfang/restart.sh` via `file_write`. ALL values must be embedded as literal constants (no variable references to the agent's context). The script receives these values baked in:
+---
+
+### Phase 5A — Manual Restart Path (legacy / non-systemd)
+
+7A. **Generate restart script** at `$HOME/.openfang/restart.sh` via `file_write`. ALL values must be embedded as literal constants (no variable references to the agent's context). The script receives these values baked in:
    - `DAEMON_PID` — the detected PID
    - `BINARY_PATH` — the installed binary path
    - `REPO_DIR` — the repository directory
@@ -403,45 +447,76 @@ If no schedule for this hand exists:
    1. Send SIGTERM to the old daemon PID, wait up to 30 seconds for it to exit, send SIGKILL if it is still running.
    2. Start the new daemon: `nohup "$BINARY_PATH" start > "$HOME/.openfang/daemon.stdout.log" 2>&1 &`
    3. Poll for `$HOME/.openfang/daemon.json` existence for up to 90 seconds (check every 5 seconds).
-   4. On success (daemon.json appears): post to Keybase #info channel:
-      ```bash
-      printf '{"method":"send","params":{"options":{"channel":{"name":"%s","topic_name":"%s","members_type":"team"},"message":{"body":"%s"}}}}' "$KEYBASE_TEAM" "info" "self-update ($(hostname)): daemon restarted successfully with new build. $(date -u +%Y-%m-%dT%H:%M:%SZ)" | keybase chat api
-      ```
+   4. On success: post to Keybase #info: `self-update ($(hostname)): daemon restarted successfully with new build.`
    5. On failure (daemon.json does not appear within 90 seconds):
       - Kill the new daemon process if it exists.
-      - Rollback the source: `git -C "$REPO_DIR" reset --hard "$ROLLBACK_COMMIT"`
-      - Clean and rebuild the old version: `cargo clean -p openfang-cli -p openfang-desktop && cd "$REPO_DIR" && cargo build --profile "$BUILD_PROFILE" -p openfang-cli -p openfang-desktop`
-      - Copy the rebuilt old binary back: `cp "$REPO_DIR/target/$BUILD_PROFILE/openfang" "$BINARY_PATH"`
-      - Restart the old version: `nohup "$BINARY_PATH" start > "$HOME/.openfang/daemon.stdout.log" 2>&1 &`
-      - Post to Keybase #alerts: `printf '{"method":"send","params":{"options":{"channel":{"name":"%s","topic_name":"%s","members_type":"team"},"message":{"body":"%s"}}}}' "$KEYBASE_TEAM" "alerts" "@drzow self-update ($(hostname)) RESTART FAILED: rolled back to $ROLLBACK_COMMIT and restarted old version. $(date -u +%Y-%m-%dT%H:%M:%SZ)" | keybase chat api`
-   6. Lock file cleanup via `trap ... EXIT` — always remove `$HOME/.openfang/self-update.lock` on script exit.
+      - Rollback source: `git -C "$REPO_DIR" reset --hard "$ROLLBACK_COMMIT"`
+      - Clean and rebuild old version, copy binary back, restart old version.
+      - Post to Keybase #alerts with @drzow.
+   6. Lock file cleanup via `trap ... EXIT`.
 
-9. **Set permissions**:
+---
+
+### Phase 5B — systemd Restart Path
+
+7B. **Generate restart script** at `$HOME/.openfang/restart.sh` via `file_write`. Embed these literals:
+   - `BINARY_PATH` — resolved installed path (target of the service's ExecStart symlink)
+   - `REPO_DIR`, `ROLLBACK_COMMIT`, `KEYBASE_TEAM`, `BUILD_PROFILE`
+   - `SERVICE_NAME` — the configured `service_name` (default `openfang.service`)
+
+   The script must:
+   1. `sleep 2` so the hand iteration finishes before the daemon dies.
+   2. `sudo -n systemctl restart "$SERVICE_NAME"` — if this returns non-zero, post to #alerts and exit 1. systemd handles SIGTERM/SIGKILL/respawn — no manual signal management.
+   3. Poll the API health endpoint for up to 90 seconds (30 × 3s):
+      ```bash
+      curl -sf http://127.0.0.1:4200/api/health
+      ```
+      Do NOT use `systemctl is-active` — it returns `active` as soon as the process spawns, before the HTTP server has bound.
+   4. On success: post to Keybase #info: `self-update ($(hostname)): daemon restarted successfully via systemd.`
+   5. On failure (health check times out):
+      - Rollback source: `git -C "$REPO_DIR" reset --hard "$ROLLBACK_COMMIT"`
+      - `cargo clean -p openfang-cli -p openfang-desktop && cargo build --profile "$BUILD_PROFILE" -p openfang-cli`
+      - `cp "$REPO_DIR/target/$BUILD_PROFILE/openfang" "$BINARY_PATH"`
+      - `sudo -n systemctl restart "$SERVICE_NAME"` — let systemd start the rolled-back binary.
+      - Wait 30s, recheck health. On success: post @drzow rollback-complete to #alerts. On failure: post CRITICAL with manual-intervention required.
+   6. Lock file cleanup via `trap ... EXIT`.
+
+The full reference implementation of the systemd restart script is documented in SKILL.md Section 3a.
+
+---
+
+### Phase 5 (continued, both modes)
+
+8. **Set permissions**:
    ```bash
    chmod 0700 "$HOME/.openfang/restart.sh"
    ```
 
-10. **Create lock file**:
-    ```bash
-    date -u +%Y-%m-%dT%H:%M:%SZ > "$HOME/.openfang/self-update.lock"
-    ```
+9. **Create lock file**:
+   ```bash
+   date -u +%Y-%m-%dT%H:%M:%SZ > "$HOME/.openfang/self-update.lock"
+   ```
 
-11. **Store pre-restart state**:
+10. **Store pre-restart state**:
     ```
     memory_store "self_update_state" "restart_initiated"
     ```
-
-12. **Post to #info**: "self-update: update initiated, daemon will restart shortly"
-    ```bash
-    printf '{"method":"send","params":{"options":{"channel":{"name":"%s","topic_name":"%s","members_type":"team"},"message":{"body":"%s"}}}}' "<keybase_team>" "info" "self-update ($(hostname)): update initiated — daemon will restart shortly. $(date -u +%Y-%m-%dT%H:%M:%SZ)" | keybase chat api
+    Also record the chosen restart mode for post-restart correlation:
+    ```
+    memory_store "self_update_restart_mode" "systemd|manual"
     ```
 
-13. **Launch the restart script**:
+11. **Post to #info**: "self-update: update initiated, daemon will restart shortly"
+    ```bash
+    printf '{"method":"send","params":{"options":{"channel":{"name":"%s","topic_name":"%s","members_type":"team"},"message":{"body":"%s"}}}}' "<keybase_team>" "info" "self-update ($(hostname)): update initiated — daemon will restart shortly via <mode>. $(date -u +%Y-%m-%dT%H:%M:%SZ)" | keybase chat api
+    ```
+
+12. **Launch the restart script** — must be detached from the daemon's process tree (the restart will kill us):
     ```bash
     nohup bash "$HOME/.openfang/restart.sh" >> "$HOME/.openfang/self-update.log" 2>&1 &
     ```
 
-14. **The agent's iteration ends here.** On next activation, Phase 0 will detect the `"restart_initiated"` state and confirm the restart succeeded.
+13. **The agent's iteration ends here.** On next activation, Phase 0 will detect the `"restart_initiated"` state and confirm the restart succeeded.
 
 ---
 
